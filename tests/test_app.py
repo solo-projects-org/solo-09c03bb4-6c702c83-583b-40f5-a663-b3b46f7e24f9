@@ -558,7 +558,7 @@ def test_option_diff_marks_changed_departure(imported, client, conn):
     assert res["removed"][0]["wait"] == 7
     assert res["added"][0]["wait"] == 10
     page = client.get(f"/batches/{batch['id']}").data.decode()
-    assert "较当前已生效" in page
+    assert "较参照版本 v1" in page
     assert "求" not in page
 
 
@@ -578,3 +578,185 @@ def test_published_batch_keeps_check_time_diff(imported, client, conn):
     assert after[1] == before[1]
     page = client.get(f"/batches/{batch['id']}").data.decode()
     assert "− B1 24:05" in page and "+ B1 24:05" in page
+
+
+def test_rejected_on_publish_uses_recheck_version_as_baseline(imported, client, conn):
+    """B is checked first; after A lands and changes wait times, B's publish
+    review rejects it.  The B batch diff must be relative to the reviewed
+    effective version (v2) and must NOT blame A's wait-time change on B.
+    """
+    upload(client, "stop_times_v2_b_late.csv", ["B"], "B v2 late")
+    upload(client, "stop_times_v2_a.csv", ["A"], "A v2")
+    batch_b = conn.execute("SELECT id FROM batches WHERE label='B v2 late'").fetchone()["id"]
+    batch_a = conn.execute("SELECT id FROM batches WHERE label='A v2'").fetchone()["id"]
+    publish(client, batch_a)  # v2; A2 arrival 1480 -> 1485, wait for B2 15 -> 10
+    assert service.publish_version(conn) == 2
+
+    ok, _results, _message = service.publish_batch(conn, batch_b)
+    assert ok is False
+    batch_b_row = conn.execute("SELECT * FROM batches WHERE id=?", (batch_b,)).fetchone()
+    assert batch_b_row["status"] == "rejected"
+    assert batch_b_row["checked_version"] == 2
+
+    results = {r["connection_id"]: r for r in service.batch_connection_results(conn, batch_b)}
+    res2 = results[2]
+    # baseline is the version the review ran against, and the removed option
+    # carries the v2 wait (10), not the check-time v1 wait (15).
+    assert res2["baseline_version"] == 2
+    assert res2["removed"] == [{"trip": "B2", "departure": 1495, "wait": 10}]
+    assert res2["added"] == []
+    # the old timetable and its effective options keep being supplied
+    assert service.publish_version(conn) == 2
+    assert options(conn, 2) == [("B2", 1495, 10)]
+    page = client.get(f"/batches/{batch_b}").data.decode()
+    assert "较参照版本 v2" in page
+    assert "等 15 分" not in page
+
+
+def test_published_batch_diff_baselines_pre_publish_version(imported, client, conn):
+    """B checked before A lands; when B later publishes at v3 its diff is
+    relative to v2 (the effective version right before the publish)."""
+    upload(client, "stop_times_v2_b_interact.csv", ["B"], "B v2")
+    upload(client, "stop_times_v2_a.csv", ["A"], "A v2")
+    batch_b = conn.execute("SELECT id FROM batches WHERE label='B v2'").fetchone()["id"]
+    batch_a = conn.execute("SELECT id FROM batches WHERE label='A v2'").fetchone()["id"]
+    publish(client, batch_a)  # v2
+    publish(client, batch_b)  # v3
+    row = conn.execute("SELECT status, publish_version FROM batches WHERE id=?", (batch_b,)).fetchone()
+    assert row["status"] == "published" and row["publish_version"] == 3
+    for res in service.batch_connection_results(conn, batch_b):
+        assert res["baseline_version"] == 2
+
+
+def test_unrelated_intervening_publish_keeps_baseline(imported, client, conn):
+    """If the only publish since the check touched unrelated routes, the diff
+    still compares against the option set actually effective at publish time
+    (v2); the content is unchanged because E shares no agreement with A.
+    """
+    upload(client, "stop_times_v2_a.csv", ["A"], "A v2")
+    batch_a = conn.execute("SELECT id FROM batches WHERE label='A v2'").fetchone()["id"]
+    checked = {
+        r["connection_id"]: (r["removed"], r["added"])
+        for r in service.batch_connection_results(conn, batch_a)
+    }
+    # E publishes at v2; it shares no agreement with A, so A's options are intact.
+    upload(client, "stop_times_v2_b.csv", ["E"], "E v2")
+    batch_e = conn.execute("SELECT id FROM batches WHERE label='E v2'").fetchone()["id"]
+    publish(client, batch_e)
+    publish(client, batch_a)  # v3; baseline is the actually effective v2
+    after = {
+        r["connection_id"]: (r["baseline_version"], r["removed"], r["added"])
+        for r in service.batch_connection_results(conn, batch_a)
+    }
+    assert all(item[0] == 2 for item in after.values())
+    assert {cid: payload[1:] for cid, payload in after.items()} == checked
+
+
+def test_legacy_database_baselines_are_rebuilt(tmp_path):
+    """A database written by the pre-fix app (no baseline_version column, stale
+    check-time snapshots) must be repaired on open and keep returning the same
+    correct diffs after restarts and further timetable swaps.
+    """
+    import sys
+
+    samples = SAMPLES
+    legacy_db = tmp_path / "legacy.sqlite3"
+
+    # Build the history with the original committed code, loaded in isolation.
+    old_dir = os.path.join(os.path.dirname(__file__), "old_code_fixture")
+    os.makedirs(old_dir, exist_ok=True)
+    import subprocess
+
+    # Recreate the pre-fix code from the initial commit when the fixture is
+    # absent (it is git-ignored). Skip only if neither source is available.
+    if not os.path.exists(os.path.join(old_dir, "nightbus", "service.py")):
+        repo_root = os.path.dirname(os.path.dirname(__file__))
+        try:
+            archive = subprocess.run(
+                ["git", "-C", repo_root, "archive", "HEAD"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["tar", "-x", "-C", old_dir],
+                input=archive.stdout,
+                check=True,
+            )
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    if not os.path.exists(os.path.join(old_dir, "nightbus", "service.py")):
+        pytest.skip("pre-fix code fixture unavailable (git archive failed)")
+
+    builder = tmp_path / "build_legacy.py"
+    builder.write_text(
+        "import sys\n"
+        f"sys.path.insert(0, {old_dir!r})\n"
+        "from nightbus import create_app, service\n"
+        "from nightbus.db import connect\n"
+        f"app = create_app({{'TESTING': True, 'CSRF_ENABLED': False, "
+        f"'DATABASE': {str(legacy_db)!r}, 'SAMPLES_DIR': {samples!r}}})\n"
+        "client = app.test_client()\n"
+        "client.post('/import/sample')\n"
+        "def up(f, routes, label):\n"
+        "    import os\n"
+        "    with open(os.path.join(%r, f), 'rb') as h:\n"
+        "        assert client.post('/upload', data={'routes': routes, 'label': label,\n"
+        "            'file': (h, f)}, content_type='multipart/form-data').status_code == 302\n"
+        "up('stop_times_v2_b_late.csv', ['B'], 'B late')\n"
+        "up('stop_times_v2_a.csv', ['A'], 'A v2')\n"
+        "conn = connect(%r)\n"
+        "b = conn.execute(\"SELECT id FROM batches WHERE label='B late'\").fetchone()['id']\n"
+        "a = conn.execute(\"SELECT id FROM batches WHERE label='A v2'\").fetchone()['id']\n"
+        "client.post(f'/batches/{a}/publish')\n"
+        "service.publish_batch(conn, b)\n"
+        "conn.close()\n"
+        % (samples, str(legacy_db))
+    )
+    subprocess.run([sys.executable, str(builder)], check=True)
+
+    # The legacy table genuinely lacks the baseline column.
+    import sqlite3
+
+    raw = sqlite3.connect(str(legacy_db))
+    assert "baseline_version" not in {r[1] for r in raw.execute("PRAGMA table_info(batch_connections)")}
+    raw.close()
+
+    application = create_app(
+        {"TESTING": True, "CSRF_ENABLED": False, "DATABASE": str(legacy_db), "SAMPLES_DIR": samples}
+    )
+    conn = connect(str(legacy_db))
+    assert conn.execute(
+        "SELECT COUNT(*) AS n FROM batch_connections WHERE baseline_version IS NULL"
+    ).fetchone()["n"] == 0
+    b_id = conn.execute("SELECT id FROM batches WHERE label='B late'").fetchone()["id"]
+    a_id = conn.execute("SELECT id FROM batches WHERE label='A v2'").fetchone()["id"]
+
+    b_res = {r["connection_id"]: r for r in service.batch_connection_results(conn, b_id)}
+    assert b_res[2]["baseline_version"] == 2
+    assert b_res[2]["removed"] == [{"trip": "B2", "departure": 1495, "wait": 10}]
+    a_res = {r["connection_id"]: r for r in service.batch_connection_results(conn, a_id)}
+    assert a_res[1]["baseline_version"] == 1
+    assert a_res[1]["removed"][0]["wait"] == 7 and a_res[1]["added"][0]["wait"] == 10
+
+    snapshot = {
+        bid: {
+            r["connection_id"]: (r["baseline_version"], r["removed"], r["added"])
+            for r in service.batch_connection_results(conn, bid)
+        }
+        for bid in (b_id, a_id)
+    }
+    # backfill is idempotent and restarts/re-queries return identical diffs
+    assert service.backfill_legacy_baselines(conn) == 0
+    conn.close()
+    application2 = create_app(
+        {"TESTING": True, "CSRF_ENABLED": False, "DATABASE": str(legacy_db), "SAMPLES_DIR": samples}
+    )
+    conn2 = connect(str(legacy_db))
+    for bid, want in snapshot.items():
+        got = {
+            r["connection_id"]: (r["baseline_version"], r["removed"], r["added"])
+            for r in service.batch_connection_results(conn2, bid)
+        }
+        assert got == want
+    conn2.close()
+    assert application2 is not None

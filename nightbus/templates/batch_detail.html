@@ -98,7 +98,7 @@
           {% endif %}
           {% if res.removed or res.added %}
             <div class="diff">
-              <span class="muted">{{ '较生效前版本：' if batch.status == 'published' else '较当前已生效：' }}</span>
+              <span class="muted">较参照版本 v{{ res.baseline_version or 0 }} 的已生效班次：</span>
               {% for item in res.removed %}
                 <span class="removed">− {{ item.trip }} {{ item.departure|clock }}（等 {{ item.wait }} 分）</span>
               {% endfor %}

@@ -123,7 +123,10 @@ CREATE TABLE IF NOT EXISTS batch_connections (
     status         TEXT NOT NULL DEFAULT 'ok',   -- ok | broken
     reason         TEXT NOT NULL DEFAULT '',
     -- the published option set this verdict was computed from, for diffing
-    previous_options TEXT NOT NULL DEFAULT ''
+    previous_options TEXT NOT NULL DEFAULT '',
+    -- publish version whose effective options ``previous_options`` was taken
+    -- from; the batch-detail diff is always relative to this version.
+    baseline_version INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_batch_connections_batch
     ON batch_connections(batch_id, status);
@@ -163,9 +166,22 @@ def connect(path: str) -> sqlite3.Connection:
     return conn
 
 
+def _column_names(conn: sqlite3.Connection, table: str) -> set[str]:
+    return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+
+
+def ensure_schema(conn: sqlite3.Connection) -> None:
+    """Create tables and apply additive migrations to pre-existing databases."""
+    conn.executescript(SCHEMA)
+    # Migration (2026-12): batch verdicts remember which published version their
+    # diff baseline came from.  NULL marks legacy rows that still need backfill.
+    if "baseline_version" not in _column_names(conn, "batch_connections"):
+        conn.execute("ALTER TABLE batch_connections ADD COLUMN baseline_version INTEGER")
+
+
 def init_db(path: str) -> None:
     conn = connect(path)
     try:
-        conn.executescript(SCHEMA)
+        ensure_schema(conn)
     finally:
         conn.close()

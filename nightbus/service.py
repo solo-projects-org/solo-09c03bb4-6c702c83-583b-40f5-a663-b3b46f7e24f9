@@ -368,35 +368,119 @@ def _option_diff(previous: str, options: list[dict]) -> tuple[list[dict], list[d
     return sorted(removed, key=key), sorted(added, key=key)
 
 
+def backfill_legacy_baselines(conn: sqlite3.Connection) -> int:
+    """Repair verdicts written before baselines were recorded.
+
+    Old databases only kept a check-time option snapshot without naming its
+    version.  We rebuild the truth deterministically by replaying every
+    published batch in version order while maintaining the effective option
+    set, then point each legacy verdict at:
+
+    * ``publish_version - 1`` and that version's effective options for
+      published batches (the pre/post diff of the actual publish);
+    * ``checked_version`` and the currently effective options for batches that
+      never landed (their verdicts are still live and the current data is the
+      only baseline that still exists for them).
+
+    Replaying batch snapshots makes the result independent of later timetable
+    changes, so re-querying an old batch after restarts or further swaps keeps
+    returning the same diff.
+    """
+    legacy = conn.execute(
+        "SELECT 1 FROM batch_connections WHERE baseline_version IS NULL LIMIT 1"
+    ).fetchone()
+    if legacy is None:
+        return 0
+
+    # Live option set while replaying history: connection_id -> {trip: option}.
+    live: dict[int, dict[str, dict]] = {}
+    # Effective option set at the end of each published version.
+    options_at_version: dict[int, dict[int, dict[str, dict]]] = {0: {}}
+
+    def snapshot_for(version: int, connection_id: int) -> str:
+        opts = options_at_version.get(version, {}).get(connection_id, {})
+        return json.dumps(
+            [
+                {"trip": trip, "departure": item["departure"], "wait": item["wait"]}
+                for trip, item in sorted(opts.items(), key=lambda kv: (kv[1]["departure"], kv[0]))
+            ],
+            ensure_ascii=False,
+        )
+
+    published = conn.execute(
+        "SELECT id, publish_version FROM batches WHERE status='published' "
+        "AND publish_version IS NOT NULL ORDER BY publish_version, id"
+    ).fetchall()
+    for batch in published:
+        version = batch["publish_version"]
+        for opt in conn.execute(
+            "SELECT connection_id, conn_trip, conn_departure, wait_minutes "
+            "FROM batch_options WHERE batch_id=? ORDER BY connection_id, conn_departure, conn_trip",
+            (batch["id"],),
+        ):
+            cid = opt["connection_id"]
+            bucket = live.setdefault(cid, {})
+            bucket[opt["conn_trip"]] = {
+                "departure": opt["conn_departure"],
+                "wait": opt["wait_minutes"],
+            }
+        options_at_version[version] = {cid: dict(opts) for cid, opts in live.items()}
+
+    repaired = 0
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for batch in conn.execute(
+            "SELECT id, status, checked_version, publish_version FROM batches ORDER BY id"
+        ):
+            rows = conn.execute(
+                "SELECT id, connection_id FROM batch_connections "
+                "WHERE batch_id=? AND baseline_version IS NULL",
+                (batch["id"],),
+            ).fetchall()
+            if not rows:
+                continue
+            if batch["status"] == "published" and batch["publish_version"]:
+                baseline = batch["publish_version"] - 1
+            else:
+                baseline = batch["checked_version"] or 0
+            for row in rows:
+                conn.execute(
+                    "UPDATE batch_connections SET baseline_version=?, previous_options=? WHERE id=?",
+                    (baseline, snapshot_for(baseline, row["connection_id"]), row["id"]),
+                )
+                repaired += 1
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    return repaired
+
+
 def _store_results(
     conn: sqlite3.Connection,
     batch_id: int,
     results: list[dict],
     *,
-    preserve_snapshot: bool = False,
+    baseline_version: int | None = None,
 ) -> None:
     """Persist batch verdicts.
 
-    ``preserve_snapshot`` keeps the option snapshot captured at check time, so a
-    published/rejected batch still shows what changed relative to the version it
-    was compared against (re-taking it after publish would always show "no diff").
+    Each verdict remembers the published version it was compared against
+    (``baseline_version``) together with that version's effective option set
+    (``previous_options``).  The batch-detail diff is always relative to this
+    recorded baseline, so it stays correct after other batches land in between.
+    The caller passes the version the verdicts were actually reviewed against.
     """
-    previous = {}
-    if preserve_snapshot:
-        previous = {
-            row["connection_id"]: row["previous_options"]
-            for row in conn.execute(
-                "SELECT connection_id, previous_options FROM batch_connections WHERE batch_id=?",
-                (batch_id,),
-            )
-        }
+    if baseline_version is None:
+        baseline_version = publish_version(conn)
     conn.execute("DELETE FROM batch_connections WHERE batch_id=?", (batch_id,))
     conn.execute("DELETE FROM batch_options WHERE batch_id=?", (batch_id,))
     for res in results:
+        snapshot = _options_snapshot(conn, res["id"])
         conn.execute(
             "INSERT INTO batch_connections(batch_id, connection_id, stop, arr_route, arr_trip, "
-            "conn_route, min_minutes, max_minutes, status, reason, previous_options) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "conn_route, min_minutes, max_minutes, status, reason, previous_options, baseline_version) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 batch_id,
                 res["id"],
@@ -408,7 +492,8 @@ def _store_results(
                 res["max_minutes"],
                 res["status"],
                 res["reason"],
-                previous.get(res["id"]) or _options_snapshot(conn, res["id"]),
+                snapshot,
+                baseline_version,
             ),
         )
         for opt in res["options"]:
@@ -612,13 +697,20 @@ def publish_batch(conn: sqlite3.Connection, batch_id: int) -> tuple[bool, list[d
         broken = [r for r in results if r["status"] != "ok"]
         version = publish_version(conn)
         if broken:
-            _store_results(conn, batch_id, results, preserve_snapshot=True)
+            # Re-evaluate against the effective version used for this review and
+            # keep supplying the previously effective times/options: nothing is
+            # applied, and the diff must be relative to that effective version
+            # (never to a stale check-time snapshot that may already include
+            # wait-time changes caused by another line's published batch).
+            _store_results(conn, batch_id, results, baseline_version=version)
             conn.execute(
                 "UPDATE batches SET status='rejected', checked_at=?, checked_version=?, note=? WHERE id=?",
                 (
                     _now(),
                     version,
-                    "生效前复核失败（已计入此前生效的改动）："
+                    "生效前复核失败（按 v"
+                    + str(version)
+                    + " 已生效数据复核）："
                     + "；".join(_describe_broken(r) for r in broken),
                     batch_id,
                 ),
@@ -626,14 +718,14 @@ def publish_batch(conn: sqlite3.Connection, batch_id: int) -> tuple[bool, list[d
             audit(
                 conn,
                 "batch_rejected_on_publish",
-                f"batch={batch_id} broken={','.join(str(r['id']) for r in broken)}",
+                f"batch={batch_id} baseline=v{version} broken={','.join(str(r['id']) for r in broken)}",
             )
             conn.execute("COMMIT")
             return False, results, "生效前复核发现断接，整批退回，未做任何改动。"
 
-        _apply_batch(conn, batch, overlay, results, version + 1)
+        _apply_batch(conn, batch, overlay, results, version, version + 1)
         conn.execute("COMMIT")
-        audit_note = f"batch={batch_id} version={version + 1} routes={','.join(selected)}"
+        audit_note = f"batch={batch_id} version={version + 1} baseline=v{version} routes={','.join(selected)}"
         conn.execute("INSERT INTO audit_log(kind, detail) VALUES('batch_published', ?)", (audit_note,))
         return True, results, "整批已生效：新时刻与各约定的可接驳班次已同步发布。"
     except Exception:
@@ -674,6 +766,7 @@ def _apply_batch(
     batch: sqlite3.Row,
     overlay: dict[str, list[StopRow]],
     results: list[dict],
+    baseline_version: int,
     new_version: int,
 ) -> None:
     selected = [c for c in batch["selected_routes"].split(",") if c]
@@ -689,8 +782,10 @@ def _apply_batch(
                 (route_id, row.stop, row.trip, row.arrival, row.departure),
             )
 
+    # Capture the verdict snapshots against the still-effective predecessor
+    # options BEFORE replacing them, otherwise the pre/post diff would be empty.
+    _store_results(conn, batch["id"], results, baseline_version=baseline_version)
     _apply_options(conn, results, batch["id"])
-    _store_results(conn, batch["id"], results, preserve_snapshot=True)
     version = _bump_version(conn)
     assert version == new_version
     conn.execute(
@@ -701,7 +796,7 @@ def _apply_batch(
             new_version,
             new_version,
             ",".join(_coverage(conn, selected, affected)),
-            "已生效",
+            "已生效（差异参照 v" + str(baseline_version) + "）",
             batch["id"],
         ),
     )

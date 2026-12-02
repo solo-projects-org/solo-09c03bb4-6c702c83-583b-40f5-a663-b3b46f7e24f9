@@ -6,6 +6,7 @@ from pathlib import Path
 from flask import Flask
 
 from . import db as db_module
+from . import service as service_module
 from .web import bp
 
 
@@ -27,6 +28,14 @@ def create_app(test_config: dict | None = None) -> Flask:
         app.config.update(test_config)
 
     db_module.init_db(app.config["DATABASE"])
+    # One-shot repair of databases created before diff baselines were tracked.
+    # Runs inside a short-lived connection so the SQLite volume keeps working
+    # unchanged and historical batch diffs become version-accurate.
+    repair_conn = db_module.connect(app.config["DATABASE"])
+    try:
+        service_module.backfill_legacy_baselines(repair_conn)
+    finally:
+        repair_conn.close()
     app.register_blueprint(bp)
 
     @app.context_processor
